@@ -14,7 +14,10 @@ let captionState = {
   loadStats: null,
   loadLog: [],
   status: 'idle',
-  error: null
+  error: null,
+  transcriptEntries: [],
+  sessionId: null,
+  transcriptSeq: 0
 };
 
 let creatingOffscreen = null;
@@ -25,6 +28,8 @@ const NON_CAPTURABLE_PREFIXES = ['chrome://', 'chrome-extension://', 'edge://', 
 const MIN_LAYOUT_WIDTH = 260;
 const MIN_LAYOUT_HEIGHT = 56;
 const INSTALLED_MODELS_STORAGE_KEY = 'installedModels';
+const TRANSCRIPT_STORAGE_KEY = 'transcriptEntries';
+const MAX_TRANSCRIPT_ENTRIES = 5000;
 const DEFAULT_TUNING = {
   windowSeconds: 3,
   minSeconds: 0.5,
@@ -294,11 +299,12 @@ function appendLoadLog(message) {
 }
 
 async function publishState() {
-  await chrome.storage.session.set({ captionState });
+  const { transcriptEntries: _, ...stateForStorage } = captionState;
+  await chrome.storage.session.set({ captionState: stateForStorage });
   await setBadge(captionState);
 
   try {
-    await chrome.runtime.sendMessage({ type: 'STATE_UPDATE', state: captionState });
+    await chrome.runtime.sendMessage({ type: 'STATE_UPDATE', state: stateForStorage });
   } catch {
     // Popup may be closed.
   }
@@ -634,7 +640,9 @@ async function startCaptioning({ tabId, model, language, tuning }) {
     language: requestedLanguage,
     tuning: selectedTuning,
     status: 'starting',
-    error: null
+    error: null,
+    sessionId: crypto.randomUUID(),
+    transcriptSeq: 0
   };
   await publishState();
 
@@ -673,6 +681,11 @@ async function stopCaptioning() {
       // Ignore tabs where content script is not available.
     }
   }
+
+  // Flush transcript entries to persistent storage
+  await chrome.storage.local.set({
+    [TRANSCRIPT_STORAGE_KEY]: captionState.transcriptEntries
+  });
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -711,7 +724,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           installedModels: []
         };
       }
-      sendResponse({ ok: true, state: captionState });
+      const { transcriptEntries: _, ...state } = captionState;
+      sendResponse({ ok: true, state });
       return;
     }
 
@@ -927,6 +941,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
 
+      const text = String(message.text || '').trim();
+      const prev = captionState.transcriptEntries[captionState.transcriptEntries.length - 1];
+      if (text && (!prev || prev.text !== text)) {
+        captionState.transcriptEntries.push({
+          sessionId: captionState.sessionId || 'unknown',
+          seq: captionState.transcriptSeq++,
+          ts: Date.now(),
+          text
+        });
+
+        if (captionState.transcriptEntries.length > MAX_TRANSCRIPT_ENTRIES) {
+          captionState.transcriptEntries.splice(0, 100);
+        }
+
+        if (captionState.transcriptEntries.length % 500 === 0) {
+          chrome.storage.local.set({
+            [TRANSCRIPT_STORAGE_KEY]: captionState.transcriptEntries
+          }).catch(() => {});
+        }
+      }
+
       chrome.tabs
         .sendMessage(captionState.tabId, {
           type: 'SUBTITLE_TEXT',
@@ -935,6 +970,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         .catch(() => {
           // Ignore if target tab can't receive at this moment.
         });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'GET_TRANSCRIPT_ENTRIES') {
+      sendResponse({ ok: true, entries: captionState.transcriptEntries });
+      return;
+    }
+
+    if (message.type === 'CLEAR_TRANSCRIPT') {
+      captionState.transcriptEntries = [];
+      captionState.sessionId = null;
+      captionState.transcriptSeq = 0;
+      await chrome.storage.local.set({ [TRANSCRIPT_STORAGE_KEY]: [] });
       sendResponse({ ok: true });
       return;
     }
@@ -970,6 +1019,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 chrome.runtime.onStartup.addListener(async () => {
   const stored = await chrome.storage.session.get('captionState');
+  const transcriptStored = await chrome.storage.local.get(TRANSCRIPT_STORAGE_KEY);
+  const transcriptEntries = Array.isArray(transcriptStored?.[TRANSCRIPT_STORAGE_KEY])
+    ? transcriptStored[TRANSCRIPT_STORAGE_KEY].slice(-MAX_TRANSCRIPT_ENTRIES)
+    : [];
   await hydrateInstalledModels();
   const installedModels = normalizeInstalledModels(captionState.installedModels);
   if (stored?.captionState) {
@@ -987,14 +1040,16 @@ chrome.runtime.onStartup.addListener(async () => {
       running: false,
       tabId: null,
       modelLoading: false,
-      status: stored.captionState.modelReady ? 'model ready' : 'idle'
+      status: stored.captionState.modelReady ? 'model ready' : 'idle',
+      transcriptEntries
     };
     await publishState();
   } else {
     captionState = {
       ...captionState,
       tuning: sanitizeTuning(null, DEFAULT_TUNING),
-      installedModels
+      installedModels,
+      transcriptEntries
     };
     await publishState();
   }

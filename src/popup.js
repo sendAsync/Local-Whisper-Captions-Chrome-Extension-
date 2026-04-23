@@ -20,6 +20,10 @@ const tuneBaseWindowSecondsEl = document.getElementById('tune-base-window-second
 const tuneBaseChunkLengthEl = document.getElementById('tune-base-chunk-length');
 const tuneBaseStrideLengthEl = document.getElementById('tune-base-stride-length');
 const installedModelsEl = document.getElementById('installed-models');
+const transcriptCountEl = document.getElementById('transcript-count');
+const downloadTranscriptBtn = document.getElementById('download-transcript');
+const clearTranscriptBtn = document.getElementById('clear-transcript');
+const exportFormatSelect = document.getElementById('export-format');
 
 let statePoller = null;
 let initializedInputs = false;
@@ -250,6 +254,87 @@ function renderInstalledModels(state) {
   }
 }
 
+// --- Transcript export helpers ---
+
+function formatTimestampSRT(ts) {
+  const date = new Date(ts);
+  const h = String(date.getHours()).padStart(2, '0');
+  const m = String(date.getMinutes()).padStart(2, '0');
+  const s = String(date.getSeconds()).padStart(2, '0');
+  const ms = String(date.getMilliseconds()).padStart(3, '0');
+  return `${h}:${m}:${s},${ms}`;
+}
+
+function formatTimestampTXT(ts) {
+  return new Date(ts).toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+}
+
+function formatTranscriptTXT(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return '';
+  }
+  return entries.map((e) => `[${formatTimestampTXT(e.ts)}] ${e.text}`).join('\n');
+}
+
+function formatTranscriptSRT(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return '';
+  }
+  return entries
+    .map((e, i) => {
+      const start = formatTimestampSRT(e.ts);
+      const next = entries[i + 1];
+      const end = next ? formatTimestampSRT(next.ts) : formatTimestampSRT(e.ts + 3000);
+      return `${i + 1}\n${start} --> ${end}\n${e.text}`;
+    })
+    .join('\n\n');
+}
+
+function buildDownloadFilename(format) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const timeStr = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  return `captions-${dateStr}-${timeStr}.${format}`;
+}
+
+function downloadTranscript(entries, format) {
+  const text = format === 'srt' ? formatTranscriptSRT(entries) : formatTranscriptTXT(entries);
+  if (!text) {
+    return;
+  }
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = buildDownloadFilename(format);
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  }, 100);
+}
+
+async function clearTranscript() {
+  await chrome.runtime.sendMessage({ type: 'CLEAR_TRANSCRIPT' });
+  updateTranscriptUI([]);
+}
+
+function updateTranscriptUI(entries) {
+  const count = Array.isArray(entries) ? entries.length : 0;
+  transcriptCountEl.textContent = `${count} line${count !== 1 ? 's' : ''}`;
+  const hasEntries = count > 0;
+  downloadTranscriptBtn.disabled = !hasEntries;
+  clearTranscriptBtn.disabled = !hasEntries;
+}
+
 function render(state) {
   statusEl.textContent = formatStatus(state);
 
@@ -297,6 +382,10 @@ function render(state) {
   loadDebugEl.textContent = formatLoadDebug(state);
   loadLogEl.textContent = formatLoadLog(state);
   renderInstalledModels(state);
+
+  chrome.runtime.sendMessage({ type: 'GET_TRANSCRIPT_ENTRIES' }).then((res) => {
+    updateTranscriptUI(res?.entries || []);
+  }).catch(() => {});
 }
 
 async function getActiveTabId() {
@@ -384,6 +473,17 @@ applyTuningButton.addEventListener('click', () => {
   applyTuning().catch((error) => {
     render({ running: false, error: error.message || String(error) });
   });
+});
+
+downloadTranscriptBtn.addEventListener('click', async () => {
+  const response = await chrome.runtime.sendMessage({ type: 'GET_TRANSCRIPT_ENTRIES' });
+  const entries = Array.isArray(response?.entries) ? response.entries : [];
+  const format = exportFormatSelect?.value || 'txt';
+  downloadTranscript(entries, format);
+});
+
+clearTranscriptBtn.addEventListener('click', () => {
+  clearTranscript().catch(() => {});
 });
 
 modelSelect.addEventListener('change', () => {

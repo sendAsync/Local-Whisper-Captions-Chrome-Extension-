@@ -99,6 +99,20 @@
         </ul>
       </section>
 
+      <section class="transcript-panel">
+        <div class="transcript-header">
+          <span id="transcript-count">0 lines</span>
+          <div class="transcript-actions">
+            <select id="export-format" class="export-format-select">
+              <option value="txt">.txt</option>
+              <option value="srt">.srt</option>
+            </select>
+            <button id="download-transcript" class="secondary transcript-btn" type="button" disabled>Download</button>
+            <button id="clear-transcript" class="secondary transcript-btn" type="button" disabled>Clear</button>
+          </div>
+        </div>
+      </section>
+
       <p id="status">Idle</p>
       <p id="model-state" class="model-state"></p>
       <pre id="load-debug" class="load-debug">No model activity yet.</pre>
