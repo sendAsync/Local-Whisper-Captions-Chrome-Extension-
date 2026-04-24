@@ -50,6 +50,19 @@
         <option value="fa">Persian</option>
       </select>
 
+      <div class="server-panel">
+        <label class="checkbox-label">
+          <input type="checkbox" id="server-mode" />
+          Local Server Mode
+        </label>
+        <div id="server-url-row" class="server-url-row">
+          <label for="server-url">Server URL</label>
+          <input type="text" id="server-url" value="http://localhost:9000" placeholder="http://localhost:9000" />
+          <span id="server-status" class="server-status"></span>
+        </div>
+        <p class="hint">Requires python server/server.py running locally</p>
+      </div>
+
       <div class="controls controls-three">
         <button id="load" class="secondary">Load model</button>
         <button id="start">Start</button>

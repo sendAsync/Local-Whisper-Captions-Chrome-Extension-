@@ -17,7 +17,9 @@ let captionState = {
   error: null,
   transcriptEntries: [],
   sessionId: null,
-  transcriptSeq: 0
+  transcriptSeq: 0,
+  serverMode: false,
+  serverUrl: 'http://localhost:9000'
 };
 
 let creatingOffscreen = null;
@@ -932,6 +934,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       appendLoadLog(`runtime warning: ${message.warning || 'Unknown warning'}`);
       await publishState();
       sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'SET_SERVER_MODE') {
+      const enabled = Boolean(message.enabled);
+      const url = String(message.serverUrl || 'http://localhost:9000');
+      captionState = { ...captionState, serverMode: enabled, serverUrl: url };
+      await sendToOffscreen({ type: 'SET_SERVER_MODE', enabled, serverUrl: url });
+      await publishState();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'SERVER_STATUS') {
+      try {
+        const response = await chrome.runtime.sendMessage({ ...message, target: 'offscreen' });
+        sendResponse(response);
+      } catch {
+        sendResponse({ ok: true, serverUp: false });
+      }
       return;
     }
 

@@ -54,6 +54,12 @@ let lastTranscriptText = '';
 let lastVoiceAt = 0;
 let runtimeSettings = { ...DEFAULT_RUNTIME_SETTINGS };
 
+// Local server mode
+let serverMode = false;
+let serverUrl = 'http://localhost:9000';
+let serverTranscribeBusy = false;
+let serverQueuedAudio = null;
+
 let stream = null;
 let monitorAudio = null;
 let audioContext = null;
@@ -70,6 +76,14 @@ let lastRuntimeWarningAt = 0;
 function resetBuffer() {
   pcmChunks = [];
   totalSamples = 0;
+}
+
+async function logDebug(msg) {
+  const now = Date.now();
+  if (now - lastRuntimeWarningAt > 1500) {
+    lastRuntimeWarningAt = now + 500; // separate from error throttle
+    notifyBackground('OFFSCREEN_RUNTIME_WARNING', { warning: `[DEBUG] ${msg}` }).catch(() => {});
+  }
 }
 
 async function notifyBackground(type, payload = {}) {
@@ -532,10 +546,25 @@ async function ensureModel({ model, language, tuning }) {
               }
             }
 
-            const recognizer = await pipeline('automatic-speech-recognition', currentModel, {
-              device: 'wasm',
-              progress_callback: progressCallback
-            });
+            // Try with 4 threads first (better for larger models)
+            env.backends.onnx.wasm.numThreads = 4;
+            let recognizer;
+            try {
+              recognizer = await pipeline('automatic-speech-recognition', currentModel, {
+                device: 'wasm',
+                progress_callback: progressCallback
+              });
+            } catch (err) {
+              // Fall back to single-threaded if multi-threaded fails
+              env.backends.onnx.wasm.numThreads = 1;
+              await notifyBackground('OFFSCREEN_RUNTIME_WARNING', {
+                warning: `multi-thread wasm failed: ${String(err?.message || err)}, retrying with 1 thread`
+              });
+              recognizer = await pipeline('automatic-speech-recognition', currentModel, {
+                device: 'wasm',
+                progress_callback: progressCallback
+              });
+            }
 
             await notifyBackground('OFFSCREEN_MODEL_PROGRESS', {
               status: 'model backend: wasm',
@@ -577,15 +606,18 @@ async function ensureModel({ model, language, tuning }) {
 
 async function runTranscription(audio16k) {
   if (!isCapturing || !modelReady || !recognizerPromise) {
+    logDebug(`runTranscription skipped: isCapturing=${isCapturing} modelReady=${modelReady} recognizerPromise=${recognizerPromise ? 'set' : 'null'}`);
     return;
   }
 
   if (transcribeBusy) {
+    logDebug('transcribe busy, queuing audio');
     queuedAudio = audio16k;
     return;
   }
 
   transcribeBusy = true;
+  logDebug(`transcribing ${audio16k.length} samples, model=${currentModel}`);
   try {
     const recognizer = await recognizerPromise;
     const supportsLanguageToken = canForceLanguageSelection(recognizer, currentLanguage);
@@ -635,17 +667,77 @@ async function runTranscription(audio16k) {
   }
 }
 
+async function runServerTranscription(audio16k) {
+  if (!isCapturing) {
+    return;
+  }
+
+  if (serverTranscribeBusy) {
+    serverQueuedAudio = audio16k;
+    return;
+  }
+
+  serverTranscribeBusy = true;
+  try {
+    // Convert Float32Array to raw bytes
+    const byteCount = audio16k.length * 4;
+    const buffer = new ArrayBuffer(byteCount);
+    const view = new Float32Array(buffer);
+    view.set(audio16k);
+
+    const url = `${serverUrl}/transcribe?language=${encodeURIComponent(currentLanguage || 'en')}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      body: buffer,
+      headers: {
+        'Content-Type': 'application/octet-stream'
+      }
+    });
+
+    if (!response.ok) {
+      throw new Error(`Server error: ${response.status}`);
+    }
+
+    const result = await response.json();
+    const text = String(result.text || '').trim();
+
+    if (isCapturing && text && text !== lastTranscriptText) {
+      lastTranscriptText = text;
+      await notifyBackground('OFFSCREEN_TRANSCRIPT', { text });
+    }
+  } catch (error) {
+    const warning = error?.message || String(error);
+    const now = Date.now();
+    if (now - lastRuntimeWarningAt > 1500) {
+      lastRuntimeWarningAt = now;
+      await notifyBackground('OFFSCREEN_RUNTIME_WARNING', { warning: `[server] ${warning}` });
+    }
+  } finally {
+    serverTranscribeBusy = false;
+    if (serverQueuedAudio) {
+      const next = serverQueuedAudio;
+      serverQueuedAudio = null;
+      runServerTranscription(next).catch(() => {});
+    }
+  }
+}
+
 function maybeDispatchTranscription() {
-  if (!isCapturing || !modelReady || !audioContext) {
+  if (!isCapturing || !audioContext) {
+    return;
+  }
+
+  if (!serverMode && (!modelReady || !recognizerPromise)) {
     return;
   }
 
   const now = Date.now();
-  if (now - lastDispatchedAt < runtimeSettings.dispatchIntervalMs) {
-    return;
-  }
 
-  const minimumSamples = Math.floor(audioContext.sampleRate * runtimeSettings.minSeconds);
+  // Require significantly more audio before dispatching on large models
+  const isLargeModel = currentModel && currentModel.includes('small');
+  const isMediumModel = currentModel && currentModel.includes('medium');
+  const sampleMultiplier = isLargeModel ? 2.5 : 1;
+  const minimumSamples = Math.floor(audioContext.sampleRate * runtimeSettings.minSeconds * sampleMultiplier);
   if (totalSamples < minimumSamples) {
     return;
   }
@@ -655,20 +747,40 @@ function maybeDispatchTranscription() {
   const normalized = resampleLinear(audio, audioContext.sampleRate, TARGET_RATE);
   const rms = calculateRms(normalized);
 
+  const baseDispatchMs = runtimeSettings.dispatchIntervalMs;
+  const effectiveDispatchMs = isLargeModel
+    ? Math.max(baseDispatchMs * 2, 2000)
+    : isMediumModel
+    ? Math.max(baseDispatchMs * 3, 3000)
+    : baseDispatchMs;
+
+  if (now - lastDispatchedAt < effectiveDispatchMs) {
+    return;
+  }
+
+  logDebug(`dispatch: rms=${rms.toFixed(4)} threshold=${runtimeSettings.silenceRmsThreshold} totalSamples=${totalSamples} minSamples=${minimumSamples} dispatchGap=${now - lastDispatchedAt}ms effectiveDispatch=${effectiveDispatchMs}ms`);
+
   if (rms >= runtimeSettings.silenceRmsThreshold) {
     lastVoiceAt = now;
   } else if (now - lastVoiceAt > runtimeSettings.voiceHoldMs) {
+    logDebug('silence: voice hold exceeded, skipping dispatch');
     return;
   }
 
   lastDispatchedAt = now;
-  runTranscription(normalized).catch(() => {});
+  if (serverMode) {
+    runServerTranscription(normalized).catch(() => {});
+  } else {
+    runTranscription(normalized).catch(() => {});
+  }
 }
 
 async function stopCapture() {
   isCapturing = false;
   transcribeBusy = false;
   queuedAudio = null;
+  serverTranscribeBusy = false;
+  serverQueuedAudio = null;
   lastTranscriptText = '';
   lastVoiceAt = 0;
 
@@ -711,6 +823,16 @@ async function stopCapture() {
 }
 
 async function preloadModel({ model, language, tuning, onnxUrl }) {
+  if (serverMode) {
+    // In server mode, skip in-browser model loading
+    currentTabId = null;
+    modelReady = false;
+    modelLoading = false;
+    modelOnnxUrl = null;
+    applyRuntimeSettings(tuning);
+    await notifyBackground('OFFSCREEN_MODEL_READY', { model: 'server', loadMs: 0 });
+    return;
+  }
   currentTabId = null;
   modelOnnxUrl = onnxUrl || null;
   applyRuntimeSettings(tuning);
@@ -727,7 +849,13 @@ async function startCapture({ streamId, tabId, model, language, tuning }) {
   lastTranscriptText = '';
   lastVoiceAt = 0;
 
-  await ensureModel({ model: currentModel, language: currentLanguage, tuning });
+  if (!serverMode) {
+    await ensureModel({ model: currentModel, language: currentLanguage, tuning });
+  } else {
+    // In server mode, we're immediately ready
+    modelReady = true;
+    modelLoading = false;
+  }
 
   stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -798,6 +926,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.type === 'UPDATE_SETTINGS') {
       applyRuntimeSettings(message.tuning);
       sendResponse({ ok: true, settings: runtimeSettings });
+      return;
+    }
+
+    if (message.type === 'SET_SERVER_MODE') {
+      serverMode = Boolean(message.enabled);
+      serverUrl = String(message.serverUrl || 'http://localhost:9000');
+      modelReady = serverMode;
+      modelLoading = false;
+      logDebug(`server mode: ${serverMode ? 'ON' : 'OFF'}, url=${serverUrl}`);
+      sendResponse({ ok: true, serverMode, serverUrl });
+      return;
+    }
+
+    if (message.type === 'SERVER_STATUS') {
+      // Ping the server to check if it's alive
+      try {
+        const response = await fetch(`${serverUrl}/`, { signal: AbortSignal.timeout(3000) });
+        const data = await response.json();
+        sendResponse({ ok: true, serverUp: true, model: data.model, device: data.device });
+      } catch (e) {
+        sendResponse({ ok: true, serverUp: false, error: String(e.message || e) });
+      }
       return;
     }
 

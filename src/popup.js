@@ -24,10 +24,16 @@ const transcriptCountEl = document.getElementById('transcript-count');
 const downloadTranscriptBtn = document.getElementById('download-transcript');
 const clearTranscriptBtn = document.getElementById('clear-transcript');
 const exportFormatSelect = document.getElementById('export-format');
+const serverModeToggle = document.getElementById('server-mode');
+const serverUrlInput = document.getElementById('server-url');
+const serverStatusEl = document.getElementById('server-status');
+const serverUrlRow = document.getElementById('server-url-row');
 
 let statePoller = null;
 let initializedInputs = false;
 let initializedTuning = false;
+let serverMode = false;
+let serverUrl = 'http://localhost:9000';
 
 const DEFAULT_TUNING = {
   windowSeconds: 3,
@@ -341,9 +347,15 @@ function render(state) {
   const selectedModelReady = isSelectedModelReady(state);
   const modelLoading = Boolean(state?.modelLoading);
   const running = Boolean(state?.running);
+  const serverModeActive = Boolean(state?.serverMode);
 
-  loadButton.disabled = modelLoading || running;
-  startButton.disabled = running || modelLoading;
+  if (serverModeActive) {
+    loadButton.disabled = running;
+    startButton.disabled = running;
+  } else {
+    loadButton.disabled = modelLoading || running;
+    startButton.disabled = running || modelLoading;
+  }
   stopButton.disabled = !running;
 
   if (!initializedInputs) {
@@ -352,6 +364,16 @@ function render(state) {
     }
     if (state?.language) {
       languageSelect.value = normalizeLanguageValue(state.language);
+    }
+    if (state?.serverMode !== undefined) {
+      serverMode = state.serverMode;
+      serverModeToggle.checked = serverMode;
+      serverUrlRow.style.opacity = serverMode ? '1' : '0.4';
+      serverUrlInput.disabled = !serverMode;
+      if (serverMode && state.serverUrl) {
+        serverUrlInput.value = state.serverUrl;
+        serverUrl = state.serverUrl;
+      }
     }
     initializedInputs = true;
   }
@@ -367,7 +389,9 @@ function render(state) {
     languageSelect.value = 'en';
   }
 
-  if (modelLoading) {
+  if (serverModeActive) {
+    modelStateEl.textContent = 'Server mode';
+  } else if (modelLoading) {
     modelStateEl.textContent = `Loading ${state.model || modelSelect.value}...`;
   } else if (state?.modelReady && state?.loadedModel) {
     if (state.loadedModel === modelSelect.value) {
@@ -394,6 +418,17 @@ async function getActiveTabId() {
 }
 
 async function loadModel() {
+  if (serverMode) {
+    // In server mode, just enable server mode and check server status
+    await chrome.runtime.sendMessage({
+      type: 'SET_SERVER_MODE',
+      enabled: true,
+      serverUrl: serverUrl
+    });
+    await checkServerStatus();
+    return;
+  }
+
   const response = await chrome.runtime.sendMessage({
     type: 'LOAD_MODEL',
     model: modelSelect.value,
@@ -407,6 +442,15 @@ async function loadModel() {
 }
 
 async function start() {
+  if (serverMode) {
+    // Ensure server mode is enabled before starting
+    await chrome.runtime.sendMessage({
+      type: 'SET_SERVER_MODE',
+      enabled: true,
+      serverUrl: serverUrl
+    });
+  }
+
   const tabId = await getActiveTabId();
   if (typeof tabId !== 'number') {
     render({ running: false, error: 'No active tab found' });
@@ -495,6 +539,59 @@ modelSelect.addEventListener('change', () => {
   chrome.runtime.sendMessage({ type: 'GET_STATE' }).then((response) => {
     render(response?.state || { running: false });
   });
+});
+
+async function checkServerStatus() {
+  if (!serverStatusEl) return;
+
+  serverStatusEl.textContent = '...';
+  serverStatusEl.className = 'server-status checking';
+
+  try {
+    const response = await chrome.runtime.sendMessage({ type: 'SERVER_STATUS' });
+    if (response?.serverUp) {
+      serverStatusEl.textContent = `OK`;
+      serverStatusEl.className = 'server-status ok';
+      const statusText = response.device ? ` (${response.device})` : '';
+      serverStatusEl.textContent = `OK${statusText}`;
+      statusEl.textContent = `Server: ${response.model || 'ready'}`;
+    } else {
+      serverStatusEl.textContent = 'DOWN';
+      serverStatusEl.className = 'server-status down';
+      statusEl.textContent = 'Server unreachable';
+    }
+  } catch {
+    serverStatusEl.textContent = 'DOWN';
+    serverStatusEl.className = 'server-status down';
+  }
+}
+
+serverModeToggle.addEventListener('change', async () => {
+  serverMode = serverModeToggle.checked;
+  serverUrl = serverUrlInput?.value || 'http://localhost:9000';
+  serverUrlRow.style.opacity = serverMode ? '1' : '0.4';
+  serverUrlInput.disabled = !serverMode;
+
+  await chrome.runtime.sendMessage({
+    type: 'SET_SERVER_MODE',
+    enabled: serverMode,
+    serverUrl: serverUrl
+  });
+
+  if (serverMode) {
+    await checkServerStatus();
+  } else {
+    serverStatusEl.textContent = '';
+    serverStatusEl.className = 'server-status';
+    statusEl.textContent = 'Idle';
+  }
+});
+
+serverUrlInput?.addEventListener('change', () => {
+  serverUrl = serverUrlInput.value;
+  if (serverMode) {
+    checkServerStatus();
+  }
 });
 
 function startStatePolling() {
